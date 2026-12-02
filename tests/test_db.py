@@ -62,6 +62,16 @@ class DatabaseHelperTests(unittest.TestCase):
         for row, question in zip(rows, self.seed["questions"]):
             for field in db.QUESTION_FIELDS:
                 self.assertEqual(row[field], question[field])
+            translations = {
+                translation["language"]: {
+                    field: translation[field] for field in db.TRANSLATION_FIELDS
+                }
+                for translation in conn.execute(
+                    "SELECT * FROM question_translations WHERE question_key = ?",
+                    (question["Key"],),
+                )
+            }
+            self.assertEqual(translations, question["content"])
             self.assertEqual(
                 row["image_key"], question["image"]["image_key"] if question["image"] else None
             )
@@ -87,6 +97,13 @@ class DatabaseHelperTests(unittest.TestCase):
             )
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(len(conn.execute("PRAGMA foreign_key_list(questions)").fetchall()), 2)
+        self.assertEqual(
+            len(conn.execute("PRAGMA foreign_key_list(question_translations)").fetchall()), 1
+        )
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM v_question_amount_by_topic").fetchone()[0],
+            len({(q["level"], q["topic"]) for q in self.seed["questions"]}),
+        )
 
     def test_repeated_sync_applies_updates_and_deletes_preserving_runtime_data(self):
         self.initialize()
@@ -102,7 +119,7 @@ class DatabaseHelperTests(unittest.TestCase):
 
         removed = self.seed["questions"].pop()
         updated = self.seed["questions"][0]
-        updated["question"] = "Updated question"
+        updated["content"]["NL"]["question"] = "Updated question"
         new_question = copy.deepcopy(updated)
         new_question["Key"] = max(q["Key"] for q in self.seed["questions"]) + 100
         self.seed["questions"].append(new_question)
@@ -123,8 +140,9 @@ class DatabaseHelperTests(unittest.TestCase):
         conn = db.connect_db(path=self.path)
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("SELECT value FROM runtime_data").fetchone(), ("preserved",))
-        self.assertEqual(conn.execute("SELECT question FROM questions WHERE Key=?", (updated["Key"],)).fetchone(), ("Updated question",))
+        self.assertEqual(conn.execute("SELECT question FROM question_translations WHERE question_key=? AND language='NL'", (updated["Key"],)).fetchone(), ("Updated question",))
         self.assertIsNone(conn.execute("SELECT 1 FROM questions WHERE Key=?", (removed["Key"],)).fetchone())
+        self.assertIsNone(conn.execute("SELECT 1 FROM question_translations WHERE question_key=?", (removed["Key"],)).fetchone())
         self.assertIsNotNone(conn.execute("SELECT 1 FROM questions WHERE Key=?", (new_question["Key"],)).fetchone())
         self.assertEqual(conn.execute("SELECT end_date FROM source_material WHERE source=?", (source["source"],)).fetchone(), ("2099-01-01",))
         self.assertEqual(conn.execute("SELECT image_full_name FROM image_source WHERE image_key=?", (image_key,)).fetchone(), ("Updated image",))
@@ -169,7 +187,7 @@ class DatabaseHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate question"):
             self.initialize()
         self.seed["questions"].pop()
-        self.seed["questions"][0]["question"] = "Should roll back"
+        self.seed["questions"][0]["content"]["NL"]["question"] = "Should roll back"
         self.write_seed()
         with patch.object(db, "_initialize_metar_reference", side_effect=sqlite3.OperationalError("test failure")):
             with self.assertRaisesRegex(sqlite3.OperationalError, "test failure"):
@@ -178,6 +196,63 @@ class DatabaseHelperTests(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute("SELECT * FROM questions ORDER BY Key").fetchall(), before)
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_upgrades_flat_question_schema_and_rebuilds_built_in_views(self):
+        conn = sqlite3.connect(self.path)
+        conn.executescript("""
+            CREATE TABLE questions (
+                "Key" INTEGER PRIMARY KEY, level TEXT, topic TEXT, subtopic TEXT,
+                question TEXT, true_answer TEXT, false_answers TEXT,
+                is_active INTEGER, language TEXT
+            );
+            INSERT INTO questions VALUES (1, 'A', 'Old', 'Old', 'Old?', 'Ja', 'Nee', 1, 'NL');
+            CREATE VIEW v_question_amount_by_topic AS
+                SELECT level, topic, COUNT(question) FROM questions GROUP BY level, topic;
+        """)
+        conn.close()
+        self.initialize()
+        conn = db.connect_db(path=self.path)
+        self.addCleanup(conn.close)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(questions)")}
+        self.assertTrue(columns.isdisjoint({"question", "true_answer", "false_answers", "language"}))
+        self.assertTrue(conn.execute("SELECT * FROM v_question_amount_by_topic").fetchall())
+        self.assertTrue(conn.execute("SELECT * FROM v_question_amount_by_topic_and_subtopic").fetchall())
+
+    def test_translations_share_one_question(self):
+        question = self.seed["questions"][0]
+        question["content"]["EN"] = {
+            "question": "English text", "true_answer": "Yes", "false_answers": "No",
+        }
+        self.write_seed()
+        self.initialize()
+        repository = QuestionRepository(
+            lambda: db.connect_db(path=self.path, row_factory=sqlite3.Row)
+        )
+        dutch = repository.fetch_questions_by_ids(question["level"], [question["Key"]], "NL")
+        english = repository.fetch_questions_by_ids(question["level"], [question["Key"]], "EN")
+        self.assertEqual(dutch[0]["question"], question["content"]["NL"]["question"])
+        self.assertEqual(english[0]["question"], "English text")
+        self.assertEqual(english[0]["topic"], dutch[0]["topic"])
+        self.assertEqual(
+            repository.get_available_topics(question["level"], "EN"), [question["topic"]]
+        )
+
+    def test_invalid_question_content_is_rejected(self):
+        cases = (
+            ({}, "content must map languages"),
+            ({"DE": {"question": "Q", "true_answer": "A", "false_answers": "B"}}, "unsupported language: DE"),
+            ({"NL": {"question": "Q", "true_answer": "A"}}, "must contain exactly"),
+            ({"NL": {"question": "", "true_answer": "A", "false_answers": "B"}}, "question is required"),
+        )
+        original = copy.deepcopy(self.seed["questions"][0]["content"])
+        for content, message in cases:
+            with self.subTest(message=message):
+                self.seed["questions"][0]["content"] = content
+                self.write_seed()
+                with self.assertRaisesRegex(ValueError, message):
+                    self.initialize()
+        self.seed["questions"][0]["content"] = original
+        self.assertFalse(self.path.exists())
 
     def test_conflicting_nested_metadata_is_rejected(self):
         question = next(q for q in self.seed["questions"] if q["source_material"])
@@ -200,8 +275,7 @@ class DatabaseHelperTests(unittest.TestCase):
     def test_question_queries_do_not_read_seed_after_initialization(self):
         self.initialize()
         repository = QuestionRepository(
-            lambda: db.connect_db(path=self.path, row_factory=sqlite3.Row),
-            lambda: str(self.path),
+            lambda: db.connect_db(path=self.path, row_factory=sqlite3.Row)
         )
         with patch.object(db, "_load_json", side_effect=AssertionError("Unexpected seed read")):
             self.assertTrue(repository.fetch_questions("A", 5))

@@ -176,6 +176,23 @@ source metadata is also listed in the top-level `source_material` collection,
 including sources not yet used by a question. Update every occurrence of shared
 metadata consistently. Conflicting metadata or invalid seeds prevent startup.
 
+A question's level, topic, subtopic, image and source are shared across
+languages. Its text and answers live under `content`, keyed by language code
+(`NL`, `EN`), and are stored in the `question_translations` table. To translate a
+question, add a language entry to its `content`; do not add a new question. A
+question only appears in a language that has an entry:
+
+```json
+"content": {
+  "NL": {"question": "Mag je met een A brevet een zachte helm dragen?", "true_answer": "Ja", "false_answers": "Nee"},
+  "EN": {"question": "May you wear a soft helmet with an A license?", "true_answer": "Yes", "false_answers": "No"}
+}
+```
+
+On upgrade, the startup sync drops the old `question`, `true_answer`,
+`false_answers` and `language` columns from `questions`. Custom SQLite views that
+use those columns must be rewritten to join `question_translations`.
+
 `seed/metar_reference.json` initializes the METAR reference tables. Existing
 reference entries are preserved and missing seed entries are added. METAR and
 TAF caches, rate limits, and other unrelated runtime data remain in the volume.

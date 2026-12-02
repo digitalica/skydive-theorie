@@ -273,10 +273,6 @@ def internal_server_error(_error):
     ), 500
 
 
-_language_column_cache = question_repository._LANGUAGE_COLUMN_CACHE
-
-
-
 def get_db_path():
     """Expose the shared database path resolver for tests and callers."""
     return shared_get_db_path()
@@ -295,7 +291,7 @@ def _question_repository():
     global _QUESTION_REPOSITORY
     if _QUESTION_REPOSITORY is None:
         _QUESTION_REPOSITORY = question_repository.QuestionRepository(
-            lambda: get_db_connection(), lambda: get_db_path()
+            lambda: get_db_connection()
         )
     return _QUESTION_REPOSITORY
 

@@ -6,6 +6,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from quiz import ALLOWED_LANGUAGES
+
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_LOCAL_DB = BASE_DIR / "data.db"
@@ -13,9 +15,10 @@ PRODUCTION_DB = Path("/data/data.db")
 DEFAULT_QUESTION_SEED = BASE_DIR / "seed" / "questions.json"
 DEFAULT_METAR_SEED = BASE_DIR / "seed" / "metar_reference.json"
 
-QUESTION_FIELDS = (
-    "Key", "level", "topic", "subtopic", "question", "true_answer",
-    "false_answers", "is_active", "language",
+QUESTION_FIELDS = ("Key", "level", "topic", "subtopic", "is_active")
+TRANSLATION_FIELDS = ("question", "true_answer", "false_answers")
+BUILT_IN_VIEWS = (
+    "v_question_amount_by_topic", "v_question_amount_by_topic_and_subtopic",
 )
 IMAGE_FIELDS = (
     "image_key", "image_full_name", "image_local_source",
@@ -117,7 +120,7 @@ def _validate_seed(question_seed, metar_seed):
     images = {}
     question_ids = set()
     for question in question_seed["questions"]:
-        fields = QUESTION_FIELDS + ("image", "source_material")
+        fields = QUESTION_FIELDS + ("content", "image", "source_material")
         if not isinstance(question, dict) or set(question) != set(fields):
             raise ValueError(f"Question must contain exactly: {', '.join(fields)}")
         values = {field: question[field] for field in QUESTION_FIELDS}
@@ -129,6 +132,17 @@ def _validate_seed(question_seed, metar_seed):
         if key <= 0 or key in question_ids:
             raise ValueError(f"Invalid or duplicate question Key: {key}")
         question_ids.add(key)
+
+        content = question["content"]
+        if not isinstance(content, dict) or not content:
+            raise ValueError(f"Question {key} content must map languages to translations")
+        for language, translation in content.items():
+            if language not in ALLOWED_LANGUAGES:
+                raise ValueError(f"Question {key} has unsupported language: {language}")
+            _validate_record(
+                translation, TRANSLATION_FIELDS, f"question {key} content.{language}",
+                required=TRANSLATION_FIELDS,
+            )
 
         image = question["image"]
         if image is not None:
@@ -185,17 +199,20 @@ def _insert_records(conn, table, fields, records, ignore=False):
 
 
 def _replace_question_tables(conn, question_seed, sources, images):
-    tables = ("questions", "image_source", "source_material")
-    preserved_views = list(conn.execute(
+    tables = ("question_translations", "questions", "image_source", "source_material")
+    all_views = list(conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL"
     ))
+    # Built-in views are always recreated so they follow schema changes.
+    preserved_views = [view for view in all_views if view[0] not in BUILT_IN_VIEWS]
+    table_placeholders = ", ".join("?" for _ in tables)
     preserved_objects = list(conn.execute(
         "SELECT type, name, sql FROM sqlite_master "
-        "WHERE type IN ('index', 'trigger') AND tbl_name IN (?, ?, ?) "
-        "AND sql IS NOT NULL AND name != 'question_schema'",
+        f"WHERE type IN ('index', 'trigger') AND tbl_name IN ({table_placeholders}) "
+        "AND sql IS NOT NULL AND name NOT IN ('question_schema', 'question_translation_schema')",
         tables,
     ))
-    for name, _ in preserved_views:
+    for name, _ in all_views:
         conn.execute(f"DROP VIEW {_quote_identifier(name)}")
     for table in tables:
         conn.execute(f"DROP TABLE IF EXISTS {_quote_identifier(table)}")
@@ -212,18 +229,11 @@ def _replace_question_tables(conn, question_seed, sources, images):
             start_date TEXT, end_date TEXT
         )
     """)
-    conn.execute("""
-        CREATE TABLE questions (
-            "Key" INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT, topic TEXT,
-            subtopic TEXT, question TEXT, true_answer TEXT, false_answers TEXT,
-            image_key TEXT REFERENCES image_source(image_key),
-            is_active INTEGER DEFAULT 1,
-            language TEXT DEFAULT 'NL', source TEXT REFERENCES source_material(source)
-        )
-    """)
+    create_question_schema(conn)
     _insert_records(conn, "source_material", SOURCE_FIELDS, sources)
     _insert_records(conn, "image_source", IMAGE_FIELDS, images)
     rows = []
+    translations = []
     for question in question_seed["questions"]:
         row = {field: question[field] for field in QUESTION_FIELDS}
         row["image_key"] = question["image"]["image_key"] if question["image"] else None
@@ -231,23 +241,55 @@ def _replace_question_tables(conn, question_seed, sources, images):
             question["source_material"]["source"] if question["source_material"] else None
         )
         rows.append(row)
+        for language, translation in question["content"].items():
+            translations.append(
+                {"question_key": question["Key"], "language": language, **translation}
+            )
     _insert_records(conn, "questions", QUESTION_FIELDS + ("image_key", "source"), rows)
-    conn.execute("""
-        CREATE INDEX question_schema ON questions
-        ("Key" ASC, level ASC, topic DESC, subtopic DESC, is_active ASC, language DESC)
-    """)
+    _insert_records(
+        conn, "question_translations",
+        ("question_key", "language") + TRANSLATION_FIELDS, translations,
+    )
     for _, _, sql in preserved_objects:
         conn.execute(sql)
     for _, sql in preserved_views:
         conn.execute(sql)
     conn.execute("""
-        CREATE VIEW IF NOT EXISTS v_question_amount_by_topic AS
-        SELECT level, topic, COUNT(question) FROM questions GROUP BY level, topic
+        CREATE VIEW v_question_amount_by_topic AS
+        SELECT level, topic, COUNT(*) FROM questions GROUP BY level, topic
     """)
     conn.execute("""
-        CREATE VIEW IF NOT EXISTS v_question_amount_by_topic_and_subtopic AS
-        SELECT level, topic, subtopic, COUNT(question)
+        CREATE VIEW v_question_amount_by_topic_and_subtopic AS
+        SELECT level, topic, subtopic, COUNT(*)
         FROM questions GROUP BY level, topic, subtopic
+    """)
+
+
+def create_question_schema(conn):
+    """Create the language-neutral question table and its per-language content."""
+    conn.execute("""
+        CREATE TABLE questions (
+            "Key" INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT, topic TEXT,
+            subtopic TEXT, image_key TEXT REFERENCES image_source(image_key),
+            is_active INTEGER DEFAULT 1,
+            source TEXT REFERENCES source_material(source)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE question_translations (
+            question_key INTEGER NOT NULL REFERENCES questions("Key") ON DELETE CASCADE,
+            language TEXT NOT NULL, question TEXT NOT NULL,
+            true_answer TEXT NOT NULL, false_answers TEXT NOT NULL,
+            PRIMARY KEY (question_key, language)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX question_schema ON questions
+        ("Key" ASC, level ASC, topic DESC, subtopic DESC, is_active ASC)
+    """)
+    conn.execute("""
+        CREATE INDEX question_translation_schema ON question_translations
+        (language ASC, question_key ASC)
     """)
 
 

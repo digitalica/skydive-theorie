@@ -44,6 +44,51 @@ def csrf_data(client, **data):
     return {"csrf_token": token, **data}
 
 
+def question_row(level, topic, subtopic, content, is_active=1, image_key=None, source=None):
+    """Describe one test question; content maps language to (question, true, false)."""
+    return {
+        "level": level, "topic": topic, "subtopic": subtopic, "is_active": is_active,
+        "image_key": image_key, "source": source, "content": content,
+    }
+
+
+def write_question_db(db_path, questions, images=()):
+    """Build a question database with the production schema for focused tests."""
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE source_material (
+            source TEXT NOT NULL PRIMARY KEY, start_date TEXT, end_date TEXT
+        );
+        CREATE TABLE image_source (
+            image_key TEXT PRIMARY KEY, image_full_name TEXT NOT NULL,
+            image_local_source TEXT, image_original_source TEXT,
+            start_date TEXT, end_date TEXT
+        );
+        """
+    )
+    db_module.create_question_schema(conn)
+    conn.executemany("INSERT INTO image_source VALUES (?, ?, ?, ?, ?, ?)", images)
+    for question in questions:
+        cursor = conn.execute(
+            "INSERT INTO questions (level, topic, subtopic, is_active, image_key, source) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                question["level"], question["topic"], question["subtopic"],
+                question["is_active"], question["image_key"], question["source"],
+            ),
+        )
+        for language, (text, true_answer, false_answers) in question["content"].items():
+            conn.execute(
+                "INSERT INTO question_translations "
+                "(question_key, language, question, true_answer, false_answers) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (cursor.lastrowid, language, text, true_answer, false_answers),
+            )
+    conn.commit()
+    conn.close()
+
+
 class ErrorPageTests(unittest.TestCase):
     def test_not_found_page_uses_shared_layout_and_translates(self):
         client = app.test_client()
@@ -539,38 +584,31 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                language TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
-            )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO questions (level, language, topic, subtopic, is_active, question, true_answer, false_answers) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("A", "NL", "Materiaal", "Harnas", 1, "Nederlands", "Ja", "[]"),
-                ("A", "EN", "Equipment", "Harness", 1, "English", "Yes", "[]"),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row(
+                "A", "Materiaal", "Harnas",
+                {"NL": ("Nederlands", "Ja", "[]"), "EN": ("English", "Yes", "[]")},
+            ),
+            question_row("A", "Materiaal", "Harnas", {"NL": ("Alleen Nederlands", "Ja", "[]")}),
+        ])
 
         try:
             with patch.object(app_module, "get_db_path", return_value=db_path):
-                questions = app_module.fetch_questions("A", 1, language="EN")
+                english = app_module.fetch_questions("A", 5, language="EN")
+                dutch = app_module.fetch_questions("A", 5, language="NL")
+                english_by_id = app_module.fetch_questions_by_ids("A", [1, 2], language="EN")
 
-            self.assertEqual(len(questions), 1)
-            self.assertEqual(questions[0]["question"], "English")
+            self.assertEqual(len(english), 1)
+            self.assertEqual(english[0]["question"], "English")
+            self.assertEqual(english[0]["language"], "EN")
+            self.assertEqual(
+                sorted(row["question"] for row in dutch),
+                ["Alleen Nederlands", "Nederlands"],
+            )
+            # Translations share one question ID, so the same exam ID resolves per language.
+            dutch_id = next(row["id"] for row in dutch if row["question"] == "Nederlands")
+            self.assertEqual(english[0]["id"], dutch_id)
+            self.assertEqual([row["question"] for row in english_by_id], ["English"])
         finally:
             if os.path.exists(db_path):
                 os.remove(db_path)
@@ -579,31 +617,15 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                language TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
-            )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO questions (level, language, topic, subtopic, is_active, question, true_answer, false_answers) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("A", "NL", "Materiaal", "Harnas", 1, "Nederlandse vraag", "Ja", "['Nee']"),
-                ("A", "EN", "Equipment", "Harness", 1, "English question", "Yes", "['No']"),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row(
+                "A", "Materiaal", "Harnas",
+                {
+                    "NL": ("Nederlandse vraag", "Ja", "['Nee']"),
+                    "EN": ("English question", "Yes", "['No']"),
+                },
+            ),
+        ])
 
         client = app.test_client()
         with client.session_transaction() as session:
@@ -620,7 +642,6 @@ class PracticeFlowTests(unittest.TestCase):
             )
 
         try:
-            app_module._language_column_cache.clear()
             with patch.object(app_module, "get_db_path", return_value=db_path):
                 language_response = client.post(
                     "/language",
@@ -699,35 +720,17 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT,
-                source TEXT
-            )
-            """
-        )
-        conn.executemany(
-            """
-            INSERT INTO questions
-                (level, topic, subtopic, is_active, question, true_answer, false_answers, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                ("A", "Materiaal", "Harnas", 1, "Wrong answer with source?", "Ja", "[]", "BVR20260303"),
-                ("A", "Materiaal", "Harnas", 1, "Correct answer with source?", "Ja", "[]", "Should not be shown"),
-                ("A", "Materiaal", "Harnas", 1, "Wrong answer without source?", "Ja", "[]", None),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row(
+                "A", "Materiaal", "Harnas", {"NL": ("Wrong answer with source?", "Ja", "[]")},
+                source="BVR20260303",
+            ),
+            question_row(
+                "A", "Materiaal", "Harnas", {"NL": ("Correct answer with source?", "Ja", "[]")},
+                source="Should not be shown",
+            ),
+            question_row("A", "Materiaal", "Harnas", {"NL": ("Wrong answer without source?", "Ja", "[]")}),
+        ])
 
         client = app.test_client()
         with client.session_transaction() as session:
@@ -744,7 +747,6 @@ class PracticeFlowTests(unittest.TestCase):
             )
 
         try:
-            app_module._language_column_cache.clear()
             with patch.object(app_module, "get_db_path", return_value=db_path):
                 response = client.post(
                     "/exam",
@@ -768,49 +770,23 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.executescript(
-            """
-            CREATE TABLE image_source (
-                image_key TEXT PRIMARY KEY,
-                image_full_name TEXT NOT NULL,
-                image_local_source TEXT,
-                image_original_source TEXT,
-                start_date TEXT,
-                end_date TEXT
-            );
-            INSERT INTO image_source VALUES (
-                'example-image',
-                'Example image',
-                '/question_images/example.jpg',
-                'https://source.example/image',
-                NULL,
-                NULL
-            );
-            CREATE TABLE questions (
-                Key INTEGER PRIMARY KEY,
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                language TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT,
-                image_key TEXT REFERENCES image_source(image_key)
-            );
-            INSERT INTO questions VALUES (
-                1, 'A', 'Materiaal', 'Harnas', 'NL', 1,
-                'Nederlandse vraag', 'Ja', '[]', 'example-image'
-            );
-            INSERT INTO questions VALUES (
-                2, 'A', 'Equipment', 'Harness', 'EN', 1,
-                'English question', 'Yes', '[]', 'example-image'
-            );
-            """
+        write_question_db(
+            db_path,
+            [
+                question_row(
+                    "A", "Materiaal", "Harnas",
+                    {
+                        "NL": ("Nederlandse vraag", "Ja", "[]"),
+                        "EN": ("English question", "Yes", "[]"),
+                    },
+                    image_key="example-image",
+                ),
+            ],
+            images=[(
+                "example-image", "Example image", "/question_images/example.jpg",
+                "https://source.example/image", None, None,
+            )],
         )
-        conn.commit()
-        conn.close()
 
         try:
             for language, expected_attribution, expected_question in (
@@ -828,7 +804,6 @@ class PracticeFlowTests(unittest.TestCase):
                         }
                     )
 
-                app_module._language_column_cache.clear()
                 with patch.object(app_module, "get_db_path", return_value=db_path):
                     response = client.get("/exam")
 
@@ -885,7 +860,6 @@ class PracticeFlowTests(unittest.TestCase):
                         "selected_topics": None,
                     }
                 )
-            app_module._language_column_cache.clear()
             with patch.object(app_module, "get_db_path", return_value=db_path):
                 response = client.get("/exam")
 
@@ -1003,30 +977,10 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
-            )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO questions (level, topic, subtopic, is_active, question, true_answer, false_answers) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("A", "Materiaal", "Harnas", 1, "Q1", "Ja", "[]"),
-                ("A", "Meteo", "Wind", 1, "Q2", "Ja", "[]"),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row("A", "Materiaal", "Harnas", {"NL": ("Q1", "Ja", "[]")}),
+            question_row("A", "Meteo", "Wind", {"NL": ("Q2", "Ja", "[]")}),
+        ])
 
         try:
             with patch.object(app_module, "get_db_path", return_value=db_path):
@@ -1045,31 +999,11 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
-            )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO questions (level, topic, subtopic, is_active, question, true_answer, false_answers) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("A", "Materiaal", "Harnas", 1, "Q1", "Ja", "[]"),
-                ("A", "Materiaal", "Harnas", 1, "Q2", "Ja", "[]"),
-                ("A", "Meteo", "Wind", 1, "Q3", "Ja", "[]"),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row("A", "Materiaal", "Harnas", {"NL": ("Q1", "Ja", "[]")}),
+            question_row("A", "Materiaal", "Harnas", {"NL": ("Q2", "Ja", "[]")}),
+            question_row("A", "Meteo", "Wind", {"NL": ("Q3", "Ja", "[]")}),
+        ])
 
         try:
             with patch.object(app_module, "get_db_path", return_value=db_path):
@@ -1085,45 +1019,14 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
+        write_question_db(db_path, [
+            question_row("A", topic, subtopic, {"NL": (f"{topic} {subtopic} {index}", "Ja", "[]")})
+            for topic, subtopic in (
+                ("Traffic", "Signals"), ("Traffic", "Rules"),
+                ("Weather", "Wind"), ("Weather", "Clouds"),
             )
-            """
-        )
-        rows = [
-            ("A", "Traffic", "Signals", 1, "Q1", "Ja", "[]"),
-            ("A", "Traffic", "Signals", 1, "Q2", "Ja", "[]"),
-            ("A", "Traffic", "Signals", 1, "Q3", "Ja", "[]"),
-            ("A", "Traffic", "Signals", 1, "Q4", "Ja", "[]"),
-            ("A", "Traffic", "Rules", 1, "Q5", "Ja", "[]"),
-            ("A", "Traffic", "Rules", 1, "Q6", "Ja", "[]"),
-            ("A", "Traffic", "Rules", 1, "Q7", "Ja", "[]"),
-            ("A", "Traffic", "Rules", 1, "Q8", "Ja", "[]"),
-            ("A", "Weather", "Wind", 1, "Q9", "Ja", "[]"),
-            ("A", "Weather", "Wind", 1, "Q10", "Ja", "[]"),
-            ("A", "Weather", "Wind", 1, "Q11", "Ja", "[]"),
-            ("A", "Weather", "Wind", 1, "Q12", "Ja", "[]"),
-            ("A", "Weather", "Clouds", 1, "Q13", "Ja", "[]"),
-            ("A", "Weather", "Clouds", 1, "Q14", "Ja", "[]"),
-            ("A", "Weather", "Clouds", 1, "Q15", "Ja", "[]"),
-            ("A", "Weather", "Clouds", 1, "Q16", "Ja", "[]"),
-        ]
-        conn.executemany(
-            "INSERT INTO questions (level, topic, subtopic, is_active, question, true_answer, false_answers) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-        conn.commit()
-        conn.close()
+            for index in range(4)
+        ])
 
         try:
             with patch.object(app_module, "get_db_path", return_value=db_path):
@@ -1145,38 +1048,13 @@ class PracticeFlowTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
             db_path = temp_db.name
 
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            """
-            CREATE TABLE questions (
-                id INTEGER PRIMARY KEY,
-                level TEXT,
-                topic TEXT,
-                subtopic TEXT,
-                is_active INTEGER,
-                question TEXT,
-                true_answer TEXT,
-                false_answers TEXT
-            )
-            """
-        )
-        conn.executemany(
-            """
-            INSERT INTO questions
-                (level, topic, subtopic, is_active, question, true_answer, false_answers)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                ("A", "Small", "Only", 1, f"Small {index}", "Ja", "[]")
-                for index in range(2)
-            ]
-            + [
-                ("A", "Large", "Only", 1, f"Large {index}", "Ja", "[]")
-                for index in range(10)
-            ],
-        )
-        conn.commit()
-        conn.close()
+        write_question_db(db_path, [
+            question_row("A", "Small", "Only", {"NL": (f"Small {index}", "Ja", "[]")})
+            for index in range(2)
+        ] + [
+            question_row("A", "Large", "Only", {"NL": (f"Large {index}", "Ja", "[]")})
+            for index in range(10)
+        ])
 
         try:
             with patch.object(app_module, "get_db_path", return_value=db_path):
